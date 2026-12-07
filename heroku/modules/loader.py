@@ -67,6 +67,29 @@ class ModuleInstallError(RuntimeError):
 
 
 @loader.tds
+
+
+def _github_repo_modules(owner: str, name: str, branch: str = None) -> list:
+    api = f"https://api.github.com/repos/{owner}/{name}"
+    response = requests.get(api, timeout=15)
+    response.raise_for_status()
+    repo_data = response.json()
+    selected_branch = branch or repo_data.get("default_branch") or "main"
+    tree_url = f"{api}/git/trees/{selected_branch}?recursive=1"
+    response = requests.get(tree_url, timeout=30)
+    response.raise_for_status()
+    tree_data = response.json()
+    if tree_data.get("truncated"):
+        raise ValueError("GitHub repository tree is truncated")
+    return [
+        item["path"][:-3]
+        for item in tree_data.get("tree", [])
+        if item.get("type") == "blob"
+        and item.get("path", "").endswith(".py")
+        and not item["path"].startswith(".")
+    ]
+
+
 class LoaderMod(loader.Module):
     """Loads modules"""
 
@@ -374,22 +397,31 @@ class LoaderMod(loader.Module):
             return self._links_cache[repo]["data"]
 
         try:
-            content = await utils.run_sync(
-                fetch_text,
-                f"{repo}/full.txt",
-                auth=self.config["basic_auth"],
-                trusted_url=self.config["MODULES_REPO"],
-            )
-        except (requests.RequestException, ValueError):
+            if "github.com/" in repo:
+                path = repo.split("github.com/", 1)[1].split("/")
+                owner, name = path[0], path[1].removesuffix(".git")
+                branch = None
+                if len(path) >= 4 and path[2] == "tree":
+                    branch = "/".join(path[3:])
+                data = await utils.run_sync(_github_repo_modules, owner, name, branch)
+            else:
+                content = await utils.run_sync(
+                    fetch_text,
+                    f"{repo}/full.txt",
+                    auth=self.config["basic_auth"],
+                    trusted_url=self.config["MODULES_REPO"],
+                )
+                data = [link for link in content.strip().splitlines() if link]
+        except (requests.RequestException, ValueError, IndexError):
             logger.warning("Can't load repository contents", exc_info=True)
             return []
 
         self._links_cache[repo] = {
             "exp": time.time() + 5 * 60,
-            "data": [link for link in content.strip().splitlines() if link],
+            "data": data,
         }
 
-        return self._links_cache[repo]["data"]
+        return data
 
     async def get_repo_list(
         self,
@@ -1765,38 +1797,50 @@ class LoaderMod(loader.Module):
 
     @loader.command()
     async def addrepo(self, message: Message):
-        if not (args := utils.get_args_raw(message)) or (
-            not utils.check_url(args) and not utils.check_url(f"https://{args}")
-        ):
+        if not (args := utils.get_args_raw(message)):
             await utils.answer(message, self.strings["no_repo"])
             return
 
-        if args.endswith("/"):
-            args = args[:-1]
-
-        if not args.startswith("https://") and not args.startswith("http://"):
-            args = f"https://{args}"
+        repo = args.strip().rstrip("/")
+        if not repo.startswith(("https://", "http://")):
+            repo = f"https://github.com/{repo}"
 
         try:
-            content = await utils.run_sync(
-                fetch_text,
-                f"{args}/full.txt",
-                auth=self.config["basic_auth"],
-                trusted_url=self.config["MODULES_REPO"],
-            )
-            if not content.strip():
-                raise ValueError
+            if "github.com/" in repo:
+                path = repo.split("github.com/", 1)[1].split("/")
+                if len(path) < 2:
+                    raise ValueError("Invalid GitHub repository")
+                owner, name = path[0], path[1].removesuffix(".git")
+                branch = None
+                if len(path) >= 4 and path[2] == "tree":
+                    branch = "/".join(path[3:])
+                modules = await utils.run_sync(_github_repo_modules, owner, name, branch)
+                if not modules:
+                    raise ValueError("No Python modules found")
+                if branch:
+                    repo = f"https://github.com/{owner}/{name}/tree/{branch}"
+                else:
+                    repo = f"https://github.com/{owner}/{name}"
+            else:
+                content = await utils.run_sync(
+                    fetch_text,
+                    f"{repo}/full.txt",
+                    auth=self.config["basic_auth"],
+                    trusted_url=self.config["MODULES_REPO"],
+                )
+                if not content.strip():
+                    raise ValueError
         except Exception:
             await utils.answer(message, self.strings["no_repo"])
             return
 
-        if args in self.config["ADDITIONAL_REPOS"]:
-            await utils.answer(message, self.strings["repo_exists"].format(args))
+        if repo in self.config["ADDITIONAL_REPOS"]:
+            await utils.answer(message, self.strings["repo_exists"].format(repo))
             return
 
-        self.config["ADDITIONAL_REPOS"] += [args]
-
-        await utils.answer(message, self.strings["repo_added"].format(args))
+        self.config["ADDITIONAL_REPOS"] += [repo]
+        self._links_cache.pop(repo, None)
+        await utils.answer(message, self.strings["repo_added"].format(repo))
 
     @loader.command()
     async def delrepo(self, message: Message):
