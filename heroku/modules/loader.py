@@ -111,10 +111,29 @@ def _github_repository_modules(owner: str, repository: str, branch: str = None) 
 
     modules = []
     seen = set()
+    ignored_dirs = {
+        ".github", ".gitlab", ".venv", "venv", "env", "__pycache__",
+        "tests", "test", "docs", "examples", "example", "scripts",
+        "benchmarks", "benchmark", "build", "dist", "site-packages",
+    }
+    ignored_files = {
+        "__init__.py", "conftest.py", "setup.py", "setup.cfg.py",
+        "toxfile.py", "manage.py",
+    }
     for entry in tree.get("tree", []):
         path = str(entry.get("path") or "").strip()
         if entry.get("type") != "blob" or not path.lower().endswith(".py"):
             continue
+
+        parts = path.split("/")
+        filename = parts[-1]
+        if (
+            filename.startswith(".")
+            or filename.casefold() in ignored_files
+            or any(part.startswith(".") or part.casefold() in ignored_dirs for part in parts[:-1])
+        ):
+            continue
+
         module_path = path[:-3].strip("/")
         key = module_path.casefold()
         if module_path and key not in seen:
@@ -1923,7 +1942,7 @@ class LoaderMod(loader.Module):
             await utils.answer(message, self.strings["repo_exists"].format(repo_url))
             return
 
-        repos.append(repo_url)
+        self.config["ADDITIONAL_REPOS"] = [*repos, repo_url]
         self._links_cache.pop(repo_url, None)
         await utils.answer(
             message,
