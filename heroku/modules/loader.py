@@ -1063,11 +1063,40 @@ class LoaderMod(loader.Module):
                     save_fs=save_fs,
                 )
             except ImportError as e:
-                logger.info(
-                    "Module loading failed, attemping dependency installation (%s)",
+                missing_name = (e.name or "").lower()
+                logger.exception(
+                    "ImportError while registering external module %s; missing=%r",
+                    module_label,
                     e.name,
                 )
-                requirements = [loader.IMPORT_PIP_ALIASES.get(e.name.lower(), e.name)]
+
+                # These names belong to Python itself or pip's vendored tooling.
+                # They are not installable module requirements on PyPI.
+                internal_imports = {
+                    "_colorize",
+                    "_suggestions",
+                    "readline",
+                    "_zstd",
+                }
+                if (
+                    not missing_name
+                    or missing_name in internal_imports
+                    or missing_name.startswith("pip._vendor.")
+                    or missing_name.split(".", 1)[0] in getattr(
+                        sys, "stdlib_module_names", set()
+                    )
+                ):
+                    logger.error(
+                        "Not attempting pip installation for internal/platform import %r",
+                        e.name,
+                    )
+                    if message is not None:
+                        await utils.answer(message, self.strings["load_failed"])
+                    return False
+
+                requirements = [
+                    loader.IMPORT_PIP_ALIASES.get(missing_name, e.name)
+                ]
 
                 if not requirements:
                     raise Exception("Nothing to install") from e
